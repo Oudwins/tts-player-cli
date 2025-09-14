@@ -1,5 +1,8 @@
 import { spawn, ChildProcess } from "child_process";
+import { once } from "events";
+import { Readable } from "stream";
 import readline from "readline";
+import "dotenv/config";
 
 // Audio configuration
 const SAMPLE_RATE = 48000; // 48kHz
@@ -52,7 +55,7 @@ function startAplay(): ChildProcess {
     "-", // read from stdin
   ];
 
-  const child = spawn("aplay", args, { stdio: ["pipe", "inherit", "inherit"] });
+  const child = spawn("aplay", args, { stdio: ["pipe", "ignore", "ignore"] });
   child.on("error", (err) => {
     console.error(
       "Failed to start aplay. Is ALSA installed and aplay available?",
@@ -71,6 +74,7 @@ class SilenceStreamer {
   private waitingForDrain: boolean = false;
   private suppress: boolean = false;
   private suppressTimer: NodeJS.Timeout | null = null;
+  private isPlayingStream: boolean = false;
 
   constructor(process: ChildProcess) {
     this.process = process;
@@ -129,6 +133,28 @@ class SilenceStreamer {
       this.suppressTimer = null;
     }, durationMs);
   }
+
+  async playPcmReadableStream(readable: Readable): Promise<void> {
+    const stdin = this.process.stdin;
+    if (!stdin) return;
+    // Prevent silence writes during playback
+    this.suppress = true;
+    this.isPlayingStream = true;
+
+    try {
+      for await (const chunk of readable) {
+        const buf: Buffer = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk as any);
+        if (!stdin.write(buf)) {
+          await once(stdin, "drain");
+        }
+      }
+    } finally {
+      this.isPlayingStream = false;
+      this.suppress = false;
+    }
+  }
 }
 
 function setupCli(onLine: (text: string) => void) {
@@ -138,7 +164,9 @@ function setupCli(onLine: (text: string) => void) {
     terminal: true,
   });
 
-  console.log("Paste text and press Enter to play ping. Ctrl+C to exit.");
+  console.log(
+    "Paste text and press Enter to speak via ElevenLabs. Ctrl+C to exit."
+  );
 
   const ask = () =>
     rl.question("> ", (answer) => {
@@ -163,16 +191,63 @@ async function main() {
   const streamer = new SilenceStreamer(aplay);
   streamer.start();
 
-  setupCli((_text: string) => {
-    // Play a short ping on each input
-    const ping = generatePingBuffer({
-      frequencyHz: 880,
-      durationMs: 180,
-      volume: 0.6,
-    });
-    // Temporarily stop silence to avoid queuing extra data and reduce latency
-    streamer.suppressFor(220);
-    streamer.write(ping);
+  // TTS config via env vars
+  const ELEVEN_API_KEY = process.env.ELEVENLABS_API_KEY;
+  const ELEVEN_VOICE_ID = process.env.ELEVENLABS_VOICE_ID;
+  const ELEVEN_MODEL_ID = process.env.ELEVENLABS_MODEL_ID || "eleven_v3";
+  //   const ELEVEN_OUTPUT_FORMAT =
+  //     process.env.ELEVENLABS_OUTPUT_FORMAT || "pcm_48000"; // matches our aplay config
+
+  async function fetchElevenLabsPcm(text: string): Promise<Readable> {
+    if (!ELEVEN_API_KEY || !ELEVEN_VOICE_ID) {
+      throw new Error(
+        "Missing ELEVENLABS_API_KEY or ELEVENLABS_VOICE_ID env vars."
+      );
+    }
+
+    const url = `https://api.elevenlabs.io/v1/text-to-speech/${ELEVEN_VOICE_ID}?output_format=mp3_44100_128`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "xi-api-key": ELEVEN_API_KEY,
+        "Content-Type": "application/json",
+        Accept: "application/octet-stream",
+      } as any,
+      body: JSON.stringify({
+        text,
+        model_id: ELEVEN_MODEL_ID,
+        // output_format: ELEVEN_OUTPUT_FORMAT,
+      }),
+    } as any);
+
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => "<no body>");
+      throw new Error(`ElevenLabs error ${res.status}: ${errText}`);
+    }
+
+    // Convert web ReadableStream to Node stream
+    const nodeStream = Readable.fromWeb(res.body as any);
+    return nodeStream as unknown as Readable;
+  }
+
+  let busy = false;
+  setupCli(async (text: string) => {
+    if (busy) {
+      console.log("Still playing previous audio. Please wait...");
+      return;
+    }
+    if (!text || !text.trim()) return;
+
+    try {
+      busy = true;
+      const stream = await fetchElevenLabsPcm(text.trim());
+      await streamer.playPcmReadableStream(stream);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("TTS failed:", message);
+    } finally {
+      busy = false;
+    }
   });
 
   // Also handle child exit
