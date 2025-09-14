@@ -5,6 +5,9 @@ import readline from "readline";
 const SAMPLE_RATE = 48000; // 48kHz
 const CHANNELS = 1; // mono
 const BYTES_PER_SAMPLE = 2; // 16-bit signed little-endian
+const SILENCE_CHUNK_MS = 10; // write small chunks to minimize latency
+const APLAY_BUFFER_TIME_US = 100_000; // 100ms buffer
+const APLAY_PERIOD_TIME_US = 20_000; // 20ms period
 
 // Generate a buffer of silence of a given duration in milliseconds
 function generateSilence(durationMs: number): Buffer {
@@ -42,6 +45,10 @@ function startAplay(): ChildProcess {
     String(CHANNELS),
     "-r",
     String(SAMPLE_RATE),
+    "-B",
+    String(APLAY_BUFFER_TIME_US),
+    "-F",
+    String(APLAY_PERIOD_TIME_US),
     "-", // read from stdin
   ];
 
@@ -62,11 +69,13 @@ class SilenceStreamer {
   private intervalId: NodeJS.Timeout | null = null;
   private chunk: Buffer;
   private waitingForDrain: boolean = false;
+  private suppress: boolean = false;
+  private suppressTimer: NodeJS.Timeout | null = null;
 
   constructor(process: ChildProcess) {
     this.process = process;
-    // 50ms of silence chunk
-    this.chunk = generateSilence(50);
+    // 10ms of silence chunk for low latency
+    this.chunk = generateSilence(SILENCE_CHUNK_MS);
   }
 
   start() {
@@ -74,7 +83,7 @@ class SilenceStreamer {
     this.intervalId = setInterval(() => {
       const stdin = this.process.stdin;
       if (!stdin) return;
-      if (this.waitingForDrain) return;
+      if (this.waitingForDrain || this.suppress) return;
       const ok = stdin.write(this.chunk);
       if (!ok) {
         // backpressure: pause until 'drain'
@@ -83,7 +92,7 @@ class SilenceStreamer {
           this.waitingForDrain = false;
         });
       }
-    }, 40); // write slightly faster than real-time to avoid underruns
+    }, SILENCE_CHUNK_MS); // write at real-time pacing
   }
 
   stop() {
@@ -110,6 +119,15 @@ class SilenceStreamer {
         this.waitingForDrain = false;
       });
     }
+  }
+
+  suppressFor(durationMs: number) {
+    this.suppress = true;
+    if (this.suppressTimer) clearTimeout(this.suppressTimer);
+    this.suppressTimer = setTimeout(() => {
+      this.suppress = false;
+      this.suppressTimer = null;
+    }, durationMs);
   }
 }
 
@@ -152,6 +170,8 @@ async function main() {
       durationMs: 180,
       volume: 0.6,
     });
+    // Temporarily stop silence to avoid queuing extra data and reduce latency
+    streamer.suppressFor(220);
     streamer.write(ping);
   });
 
