@@ -155,6 +155,54 @@ class SilenceStreamer {
       this.suppress = false;
     }
   }
+
+  async playMp3Stream(mp3Stream: Readable): Promise<void> {
+    // Prevent silence writes during playback
+    this.suppress = true;
+    this.isPlayingStream = true;
+
+    try {
+      // Use ffmpeg to decode MP3 to raw PCM and pipe directly to our existing aplay process
+      const ffmpeg = spawn(
+        "ffmpeg",
+        [
+          "-i",
+          "pipe:0",
+          "-f",
+          "s16le",
+          "-ar",
+          String(SAMPLE_RATE),
+          "-ac",
+          String(CHANNELS),
+          "-loglevel",
+          "error",
+          "pipe:1",
+        ],
+        {
+          stdio: ["pipe", "pipe", "ignore"],
+        }
+      );
+
+      // Handle ffmpeg errors
+      ffmpeg.on("error", (err) => {
+        console.error("ffmpeg error:", err);
+      });
+
+      // Pipe MP3 data into ffmpeg
+      mp3Stream.pipe(ffmpeg.stdin);
+
+      // Pipe decoded PCM directly into our existing aplay stdin
+      if (this.process.stdin) {
+        ffmpeg.stdout.pipe(this.process.stdin, { end: false });
+      }
+
+      // Wait for ffmpeg to finish
+      await once(ffmpeg, "close");
+    } finally {
+      this.isPlayingStream = false;
+      this.suppress = false;
+    }
+  }
 }
 
 function setupCli(onLine: (text: string) => void) {
@@ -198,7 +246,7 @@ async function main() {
   //   const ELEVEN_OUTPUT_FORMAT =
   //     process.env.ELEVENLABS_OUTPUT_FORMAT || "pcm_48000"; // matches our aplay config
 
-  async function fetchElevenLabsPcm(text: string): Promise<Readable> {
+  async function fetchElevenLabsMp3(text: string): Promise<Readable> {
     if (!ELEVEN_API_KEY || !ELEVEN_VOICE_ID) {
       throw new Error(
         "Missing ELEVENLABS_API_KEY or ELEVENLABS_VOICE_ID env vars."
@@ -240,8 +288,8 @@ async function main() {
 
     try {
       busy = true;
-      const stream = await fetchElevenLabsPcm(text.trim());
-      await streamer.playPcmReadableStream(stream);
+      const stream = await fetchElevenLabsMp3(text.trim());
+      await streamer.playMp3Stream(stream);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error("TTS failed:", message);
